@@ -292,12 +292,35 @@ def _resolve_app_dir(args: argparse.Namespace) -> Path:
     return Path(flag_dir or pos_dir or ".").expanduser()
 
 
+def _validate_remote_dir_arg(
+    args: argparse.Namespace, raw_remote_dir: object
+) -> Path:
+    """Validate ``--remote-dir`` and check for mutually exclusive live flags."""
+    from cxas_scrapi.core.diff import DiffError
+
+    if not isinstance(raw_remote_dir, str) or not raw_remote_dir.strip():
+        raise DiffError("--remote-dir cannot be empty.")
+    conflicts = [
+        flag
+        for attr, flag in (
+            ("to", "--to"),
+            ("version_id", "--version-id"),
+            ("changelog", "--changelog"),
+        )
+        if getattr(args, attr, None)
+    ]
+    if conflicts:
+        raise DiffError(
+            f"--remote-dir cannot be combined with {', '.join(conflicts)}."
+        )
+    return Path(raw_remote_dir).expanduser()
+
+
 def _validate_args(args: argparse.Namespace) -> tuple[Path, Path | None]:
     """Validates CLI flags and returns ``(source_path, remote_dir)``."""
     from cxas_scrapi.core.diff import DiffError
 
-    context_lines = getattr(args, "context", 3)
-    if context_lines < 0:
+    if getattr(args, "context", 3) < 0:
         raise DiffError("--context / -U must be >= 0.")
 
     source_path = _resolve_app_dir(args)
@@ -309,24 +332,10 @@ def _validate_args(args: argparse.Namespace) -> tuple[Path, Path | None]:
 
     raw_remote_dir = getattr(args, "remote_dir", None)
     if raw_remote_dir is not None:
-        if not isinstance(raw_remote_dir, str) or not raw_remote_dir.strip():
-            raise DiffError("--remote-dir cannot be empty.")
-        remote_dir = Path(raw_remote_dir).expanduser()
-        conflicts: list[str] = []
-        if getattr(args, "to", None):
-            conflicts.append("--to")
-        if getattr(args, "version_id", None):
-            conflicts.append("--version-id")
-        if getattr(args, "changelog", False):
-            conflicts.append("--changelog")
-        if conflicts:
-            raise DiffError(
-                f"--remote-dir cannot be combined with {', '.join(conflicts)}."
-            )
-        return source_path, remote_dir
+        return source_path, _validate_remote_dir_arg(args, raw_remote_dir)
 
     raw_to = getattr(args, "to", None)
-    has_to = bool(raw_to.strip()) if isinstance(raw_to, str) else False
+    has_to = isinstance(raw_to, str) and bool(raw_to.strip())
     has_env_app = bool(os.environ.get("CXAS_APP_ID", "").strip())
     if not has_to and not has_env_app:
         raise DiffError(
@@ -536,28 +545,21 @@ def _print_recent_changelogs(console: Console, report: DriftReport) -> None:
         console.print(Text(f"  - {' | '.join(parts)}"))
 
 
-def _print_text_report(
-    console: Console, report: DriftReport, *, verbose: bool = False
-) -> None:
-    """Renders ``DriftReport`` to a Rich Console using markup-safe Text objects."""
+def _print_text_header(console: Console, report: DriftReport) -> None:
+    """Print metadata header lines for ``DriftReport``."""
     from rich.text import Text
 
     console.print(
+        Text.assemble(("Local source:   ", "bold"), (report.local_source, ""))
+    )
+    console.print(
         Text.assemble(
-            ("Local source:   ", "bold"),
-            (report.local_source, ""),
+            ("App file:       ", "bold"), (report.app_manifest_rel, "")
         )
     )
     console.print(
         Text.assemble(
-            ("App file:       ", "bold"),
-            (report.app_manifest_rel, ""),
-        )
-    )
-    console.print(
-        Text.assemble(
-            ("Remote target:  ", "bold"),
-            (_format_remote_target(report), ""),
+            ("Remote target:  ", "bold"), (_format_remote_target(report), "")
         )
     )
     console.print(
@@ -576,6 +578,104 @@ def _print_text_report(
         )
     console.print()
 
+
+def _print_skipped_evals_note(console: Console, report: DriftReport) -> None:
+    """Print skipped-evaluations dim note when any eval files were skipped."""
+    if not report.skipped_eval_files:
+        return
+    from rich.text import Text
+
+    console.print()
+    console.print(
+        Text(
+            f"Note: Skipped {len(report.skipped_eval_files)} "
+            "evaluation file(s). Use --evals include to diff them.",
+            style="dim",
+        )
+    )
+
+
+def _print_one_sided_section(
+    console: Console,
+    title: str,
+    items: list[FileDiff],
+    marker: str,
+    style: str,
+) -> None:
+    """Print an ``Only in local`` or ``Only in remote`` file list."""
+    if not items:
+        return
+    from rich.text import Text
+
+    console.print()
+    console.print(Text(f"{title} ({len(items)}):", style=f"bold {style}"))
+    for fd in items:
+        console.print(
+            Text.assemble(
+                (f"  {marker} ", style),
+                (fd.path, style),
+                (f" ({_format_file_delta(fd)})", "dim"),
+            )
+        )
+
+
+def _print_modified_section(console: Console, modified: list[FileDiff]) -> None:
+    """Print modified files and their changed AST/JSON/YAML symbols."""
+    if not modified:
+        return
+    from rich.text import Text
+
+    console.print()
+    console.print(
+        Text(f"Modified files ({len(modified)}):", style="bold yellow")
+    )
+    for fd in modified:
+        console.print(
+            Text.assemble(
+                ("  ~ ", "yellow"),
+                (fd.path, "yellow"),
+                (f" ({_format_file_delta(fd)})", "dim"),
+            )
+        )
+        for sym in fd.symbols:
+            prefix = _symbol_prefix(sym)
+            sym_style = (
+                "green"
+                if sym.status == "added"
+                else "red"
+                if sym.status == "removed"
+                else "cyan"
+            )
+            console.print(
+                Text.assemble(
+                    ("    ", ""),
+                    (f"{prefix} {sym.name}", sym_style),
+                    (f" ({_format_symbol_delta(sym)})", "dim"),
+                )
+            )
+
+
+def _print_verbose_diffs(console: Console, report: DriftReport) -> None:
+    """Print unified diff hunks for all file categories with diff lines."""
+    sections = (
+        ("Modified", report.modified),
+        ("Only in local", report.only_in_local),
+        ("Only in remote", report.only_in_remote),
+    )
+    for label, items in sections:
+        for fd in items:
+            if fd.diff_lines:
+                _print_unified_diff_block(console, fd, label)
+
+
+def _print_text_report(
+    console: Console, report: DriftReport, *, verbose: bool = False
+) -> None:
+    """Renders ``DriftReport`` to a Rich Console using markup-safe Text objects."""
+    from rich.text import Text
+
+    _print_text_header(console, report)
+
     if not report.has_drift:
         console.print(
             Text(
@@ -584,15 +684,7 @@ def _print_text_report(
             )
         )
         _print_recent_changelogs(console, report)
-        if report.skipped_eval_files:
-            console.print()
-            console.print(
-                Text(
-                    f"Note: Skipped {len(report.skipped_eval_files)} "
-                    "evaluation file(s). Use --evals include to diff them.",
-                    style="dim",
-                )
-            )
+        _print_skipped_evals_note(console, report)
         return
 
     console.print(
@@ -606,85 +698,15 @@ def _print_text_report(
             ),
         )
     )
-
-    if report.only_in_local:
-        console.print()
-        console.print(
-            Text(
-                f"Only in local ({len(report.only_in_local)}):",
-                style="bold green",
-            )
-        )
-        for fd in report.only_in_local:
-            console.print(
-                Text.assemble(
-                    ("  + ", "green"),
-                    (fd.path, "green"),
-                    (f" ({_format_file_delta(fd)})", "dim"),
-                )
-            )
-
-    if report.only_in_remote:
-        console.print()
-        console.print(
-            Text(
-                f"Only in remote ({len(report.only_in_remote)}):",
-                style="bold red",
-            )
-        )
-        for fd in report.only_in_remote:
-            console.print(
-                Text.assemble(
-                    ("  - ", "red"),
-                    (fd.path, "red"),
-                    (f" ({_format_file_delta(fd)})", "dim"),
-                )
-            )
-
-    if report.modified:
-        console.print()
-        console.print(
-            Text(
-                f"Modified files ({len(report.modified)}):",
-                style="bold yellow",
-            )
-        )
-        for fd in report.modified:
-            console.print(
-                Text.assemble(
-                    ("  ~ ", "yellow"),
-                    (fd.path, "yellow"),
-                    (f" ({_format_file_delta(fd)})", "dim"),
-                )
-            )
-            for sym in fd.symbols:
-                prefix = _symbol_prefix(sym)
-                sym_style = (
-                    "green"
-                    if sym.status == "added"
-                    else "red"
-                    if sym.status == "removed"
-                    else "cyan"
-                )
-                console.print(
-                    Text.assemble(
-                        ("    ", ""),
-                        (f"{prefix} {sym.name}", sym_style),
-                        (f" ({_format_symbol_delta(sym)})", "dim"),
-                    )
-                )
-
+    _print_one_sided_section(
+        console, "Only in local", report.only_in_local, "+", "green"
+    )
+    _print_one_sided_section(
+        console, "Only in remote", report.only_in_remote, "-", "red"
+    )
+    _print_modified_section(console, report.modified)
     _print_recent_changelogs(console, report)
-
-    if report.skipped_eval_files:
-        console.print()
-        console.print(
-            Text(
-                f"Note: Skipped {len(report.skipped_eval_files)} "
-                "evaluation file(s). Use --evals include to diff them.",
-                style="dim",
-            )
-        )
+    _print_skipped_evals_note(console, report)
 
     if not verbose:
         console.print()
@@ -696,15 +718,7 @@ def _print_text_report(
         )
         return
 
-    for fd in report.modified:
-        if fd.diff_lines:
-            _print_unified_diff_block(console, fd, "Modified")
-    for fd in report.only_in_local:
-        if fd.diff_lines:
-            _print_unified_diff_block(console, fd, "Only in local")
-    for fd in report.only_in_remote:
-        if fd.diff_lines:
-            _print_unified_diff_block(console, fd, "Only in remote")
+    _print_verbose_diffs(console, report)
 
 
 def render_text(
@@ -752,105 +766,66 @@ def _append_markdown_changelogs(lines: list[str], report: DriftReport) -> None:
         )
 
 
-def render_markdown(
-    report: DriftReport, *, full_new_files: bool = False
-) -> str:
-    """Renders ``DriftReport`` as PR-comment-ready Markdown."""
-    lines: list[str] = [
-        "## CXAS App Diff",
-        "",
-        f"- **Local source**: `{report.local_source}`",
-        f"- **App file**: `{report.app_manifest_rel}`",
-        f"- **Remote target**: `{_format_remote_target(report)}`",
-        f"- **Mode**: `{_format_mode(report)}` (`{report.export_format}`)",
-        "",
-    ]
-
-    if not report.has_drift:
-        lines.append("**NO DRIFT** — local app matches remote target.")
-        _append_markdown_changelogs(lines, report)
-        if report.skipped_eval_files:
-            lines.extend(
-                [
-                    "",
-                    (
-                        f"> Note: Skipped {len(report.skipped_eval_files)} "
-                        "evaluation file(s). Use `--evals include` to diff them."
-                    ),
-                ]
-            )
-        return "\n".join(lines) + "\n"
-
+def _append_markdown_skipped_evals(
+    lines: list[str], report: DriftReport
+) -> None:
+    if not report.skipped_eval_files:
+        return
     lines.extend(
         [
-            (
-                f"**DRIFT DETECTED** — {len(report.modified)} modified, "
-                f"{len(report.only_in_local)} only in local, "
-                f"{len(report.only_in_remote)} only in remote."
-            ),
             "",
+            (
+                f"> Note: Skipped {len(report.skipped_eval_files)} "
+                "evaluation file(s). Use `--evals include` to diff them."
+            ),
+        ]
+    )
+
+
+def _format_markdown_details(fd: FileDiff) -> str:
+    if fd.symbols:
+        return ", ".join(
+            f"`{_symbol_prefix(s)} {_escape_md_cell(s.name)}`"
+            for s in fd.symbols
+        )
+    return "binary" if fd.binary else "—"
+
+
+def _append_markdown_summary_table(
+    lines: list[str], report: DriftReport
+) -> None:
+    lines.extend(
+        [
             "| Status | File | Details | Delta |",
             "| :--- | :--- | :--- | :--- |",
         ]
     )
-
-    for fd in report.modified:
-        if fd.symbols:
-            details = ", ".join(
-                f"`{_symbol_prefix(s)} {_escape_md_cell(s.name)}`"
-                for s in fd.symbols
+    sections = (
+        ("Modified", report.modified),
+        ("Only in local", report.only_in_local),
+        ("Only in remote", report.only_in_remote),
+    )
+    for status_label, items in sections:
+        for fd in items:
+            lines.append(
+                f"| {status_label} | `{_escape_md_cell(fd.path)}` "
+                f"| {_format_markdown_details(fd)} "
+                f"| {_escape_md_cell(_format_file_delta(fd))} |"
             )
-        elif fd.binary:
-            details = "binary"
-        else:
-            details = "—"
-        lines.append(
-            f"| Modified | `{_escape_md_cell(fd.path)}` | {details} | "
-            f"{_escape_md_cell(_format_file_delta(fd))} |"
-        )
 
-    for fd in report.only_in_local:
-        details = "binary" if fd.binary else "—"
-        lines.append(
-            f"| Only in local | `{_escape_md_cell(fd.path)}` | {details} | "
-            f"{_escape_md_cell(_format_file_delta(fd))} |"
-        )
 
-    for fd in report.only_in_remote:
-        details = "binary" if fd.binary else "—"
-        lines.append(
-            f"| Only in remote | `{_escape_md_cell(fd.path)}` | {details} | "
-            f"{_escape_md_cell(_format_file_delta(fd))} |"
-        )
-
-    _append_markdown_changelogs(lines, report)
-
-    if report.skipped_eval_files:
-        lines.extend(
-            [
-                "",
-                (
-                    f"> Note: Skipped {len(report.skipped_eval_files)} "
-                    "evaluation file(s). Use `--evals include` to diff them."
-                ),
-            ]
-        )
-
+def _append_markdown_diff_blocks(
+    lines: list[str], report: DriftReport, *, full_new_files: bool
+) -> None:
     diff_entries: list[tuple[str, FileDiff]] = [
         ("Modified", fd) for fd in report.modified if fd.diff_lines
     ]
-    if full_new_files or any(fd.diff_lines for fd in report.only_in_local):
-        diff_entries.extend(
-            ("Only in local", fd)
-            for fd in report.only_in_local
-            if fd.diff_lines
-        )
-    if full_new_files or any(fd.diff_lines for fd in report.only_in_remote):
-        diff_entries.extend(
-            ("Only in remote", fd)
-            for fd in report.only_in_remote
-            if fd.diff_lines
-        )
+    for label, items in (
+        ("Only in local", report.only_in_local),
+        ("Only in remote", report.only_in_remote),
+    ):
+        if full_new_files or any(fd.diff_lines for fd in items):
+            diff_entries.extend((label, fd) for fd in items if fd.diff_lines)
 
     for status_label, fd in diff_entries:
         diff_body = "\n".join(fd.diff_lines)
@@ -874,6 +849,41 @@ def render_markdown(
             ]
         )
 
+
+def render_markdown(
+    report: DriftReport, *, full_new_files: bool = False
+) -> str:
+    """Renders ``DriftReport`` as PR-comment-ready Markdown."""
+    lines: list[str] = [
+        "## CXAS App Diff",
+        "",
+        f"- **Local source**: `{report.local_source}`",
+        f"- **App file**: `{report.app_manifest_rel}`",
+        f"- **Remote target**: `{_format_remote_target(report)}`",
+        f"- **Mode**: `{_format_mode(report)}` (`{report.export_format}`)",
+        "",
+    ]
+
+    if not report.has_drift:
+        lines.append("**NO DRIFT** — local app matches remote target.")
+        _append_markdown_changelogs(lines, report)
+        _append_markdown_skipped_evals(lines, report)
+        return "\n".join(lines) + "\n"
+
+    lines.extend(
+        [
+            (
+                f"**DRIFT DETECTED** — {len(report.modified)} modified, "
+                f"{len(report.only_in_local)} only in local, "
+                f"{len(report.only_in_remote)} only in remote."
+            ),
+            "",
+        ]
+    )
+    _append_markdown_summary_table(lines, report)
+    _append_markdown_changelogs(lines, report)
+    _append_markdown_skipped_evals(lines, report)
+    _append_markdown_diff_blocks(lines, report, full_new_files=full_new_files)
     return "\n".join(lines) + "\n"
 
 
@@ -1089,56 +1099,61 @@ def _emit_kept_temp(work_root: Path) -> None:
 # ------------------------------------------------------------------ entrypoint
 
 
-def run_diff(args: argparse.Namespace) -> int:
-    """Executes ``cxas diff`` and returns the exit code (0, 1, or 2)."""
-    from cxas_scrapi.core.diff import AppDiffer, DiffError
+def _execute_diff(args: argparse.Namespace) -> tuple[DriftReport, Path | None]:
+    """Validate CLI args, resolve target, and execute ``AppDiffer.diff_app``."""
+    from cxas_scrapi.core.diff import AppDiffer
 
-    try:
-        source_path, remote_dir = _validate_args(args)
+    source_path, remote_dir = _validate_args(args)
+    apps_client: Apps | None = None
+    app_name: str | None = None
+    remote_display_name: str | None = None
+    if remote_dir is None:
+        apps_client, app_name, remote_display_name = _resolve_diff_target(args)
 
-        apps_client: Apps | None = None
-        app_name: str | None = None
-        remote_display_name: str | None = None
-        if remote_dir is None:
-            apps_client, app_name, remote_display_name = _resolve_diff_target(
-                args
-            )
+    differ = AppDiffer(
+        normalized=not getattr(args, "raw", False),
+        evals_mode=getattr(args, "evals", "auto"),
+        exclude_patterns=getattr(args, "exclude", None) or (),
+        context_lines=getattr(args, "context", 3),
+        full_new_files=getattr(args, "full_new_files", False),
+    )
+    raw_env_file = getattr(args, "env_file", None)
+    return differ.diff_app(
+        source_path=source_path,
+        apps_client=apps_client,
+        app_name=app_name,
+        remote_display_name=remote_display_name,
+        remote_dir=remote_dir,
+        version_id=getattr(args, "version_id", None),
+        ref=getattr(args, "ref", None),
+        env_file=(
+            Path(raw_env_file).expanduser()
+            if raw_env_file is not None
+            else None
+        ),
+        stage_cmd=getattr(args, "stage_cmd", None),
+        include_changelog=getattr(args, "changelog", False),
+        keep_temp=getattr(args, "keep_temp", False),
+    )
 
-        differ = AppDiffer(
-            normalized=not getattr(args, "raw", False),
-            evals_mode=getattr(args, "evals", "auto"),
-            exclude_patterns=getattr(args, "exclude", None) or (),
-            context_lines=getattr(args, "context", 3),
-            full_new_files=getattr(args, "full_new_files", False),
-        )
-        raw_env_file = getattr(args, "env_file", None)
-        report, kept_temp = differ.diff_app(
-            source_path=source_path,
-            apps_client=apps_client,
-            app_name=app_name,
-            remote_display_name=remote_display_name,
-            remote_dir=remote_dir,
-            version_id=getattr(args, "version_id", None),
-            ref=getattr(args, "ref", None),
-            env_file=(
-                Path(raw_env_file).expanduser()
-                if raw_env_file is not None
-                else None
-            ),
-            stage_cmd=getattr(args, "stage_cmd", None),
-            include_changelog=getattr(args, "changelog", False),
-            keep_temp=getattr(args, "keep_temp", False),
-        )
-    except DiffError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 2
-    except Exception as exc:  # noqa: BLE001
-        print(f"Error: {exc}", file=sys.stderr)
-        return 2
 
-    if kept_temp is not None:
-        _emit_kept_temp(kept_temp)
+def _render_report_string(
+    report: DriftReport,
+    *,
+    fmt: str,
+    verbose: bool,
+    full_new_files: bool,
+) -> str:
+    """Render ``report`` to a plain string in the requested output format."""
+    if fmt == "json":
+        return render_json(report, verbose=verbose)
+    if fmt == "markdown":
+        return render_markdown(report, full_new_files=full_new_files)
+    return render_text(report, verbose=verbose, no_color=True)
 
+
+def _emit_output(report: DriftReport, args: argparse.Namespace) -> None:
+    """Write HTML/file outputs and render the primary report to ``stdout``."""
     fmt = getattr(args, "format", "text")
     verbose = getattr(args, "verbose", False)
     full_new_files = getattr(args, "full_new_files", False)
@@ -1146,42 +1161,55 @@ def run_diff(args: argparse.Namespace) -> int:
     output_path = getattr(args, "output", None)
     no_color = getattr(args, "no_color", False)
 
-    try:
-        if web:
-            _write_web_report(
+    if web:
+        _write_web_report(
+            report, output_path=output_path, full_new_files=full_new_files
+        )
+
+    if output_path and not web:
+        rendered = _render_report_string(
+            report, fmt=fmt, verbose=verbose, full_new_files=full_new_files
+        )
+        dest = Path(output_path).expanduser().resolve()
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(rendered, encoding="utf-8")
+        print(f"Wrote diff report to {dest}", file=sys.stderr)
+        return
+
+    if fmt in ("json", "markdown"):
+        sys.stdout.write(
+            _render_report_string(
                 report,
-                output_path=output_path,
+                fmt=fmt,
+                verbose=verbose,
                 full_new_files=full_new_files,
             )
+        )
+        return
 
-        if output_path and not web:
-            if fmt == "json":
-                rendered = render_json(report, verbose=verbose)
-            elif fmt == "markdown":
-                rendered = render_markdown(
-                    report, full_new_files=full_new_files
-                )
-            else:
-                rendered = render_text(report, verbose=verbose, no_color=True)
-            dest = Path(output_path).expanduser().resolve()
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_text(rendered, encoding="utf-8")
-            print(f"Wrote diff report to {dest}", file=sys.stderr)
-        elif fmt == "json":
-            sys.stdout.write(render_json(report, verbose=verbose))
-        elif fmt == "markdown":
-            sys.stdout.write(
-                render_markdown(report, full_new_files=full_new_files)
-            )
-        else:
-            from rich.console import Console
+    from rich.console import Console
 
-            console = Console(
-                no_color=no_color or not sys.stdout.isatty(),
-                highlight=False,
-                soft_wrap=True,
-            )
-            _print_text_report(console, report, verbose=verbose)
+    console = Console(
+        no_color=no_color or not sys.stdout.isatty(),
+        highlight=False,
+        soft_wrap=True,
+    )
+    _print_text_report(console, report, verbose=verbose)
+
+
+def run_diff(args: argparse.Namespace) -> int:
+    """Executes ``cxas diff`` and returns the exit code (0, 1, or 2)."""
+    try:
+        report, kept_temp = _execute_diff(args)
+    except Exception as exc:  # noqa: BLE001
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    if kept_temp is not None:
+        _emit_kept_temp(kept_temp)
+
+    try:
+        _emit_output(report, args)
     except Exception as exc:  # noqa: BLE001
         print(f"Error: {exc}", file=sys.stderr)
         return 2

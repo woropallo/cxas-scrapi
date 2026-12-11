@@ -8,15 +8,15 @@ The `cxas` CLI puts the full power of CX Agent Studio in your terminal — you c
 
 These options apply to every `cxas` command:
 
-| Option                | Required | Default | Description                                                                                                                                               |
-| --------------------- | -------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `--oauth-token TOKEN` | No       | —       | OAuth bearer token for authenticating with the CES API. If omitted, the CLI falls back to `CXAS_OAUTH_TOKEN` and then to Application Default Credentials. |
+| Option | Required | Default | Description |
+|--------|----------|---------|-------------|
+| `--oauth-token TOKEN` | No | — | OAuth bearer token for authenticating with the CES API. If omitted, the CLI falls back to `CXAS_OAUTH_TOKEN` and then to Application Default Credentials. |
 
 ## Environment Variables
 
-| Variable                         | Description                                                                                                                           |
-| -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
-| `CXAS_OAUTH_TOKEN`               | OAuth bearer token. Set this instead of passing `--oauth-token` on every command.                                                     |
+| Variable | Description |
+|----------|-------------|
+| `CXAS_OAUTH_TOKEN` | OAuth bearer token. Set this instead of passing `--oauth-token` on every command. |
 | `GOOGLE_APPLICATION_CREDENTIALS` | Path to a service account key file. Used as a fallback when no OAuth token is present, following standard Google Cloud ADC behaviour. |
 
 ## Resource Identifier Format
@@ -37,44 +37,42 @@ When you pass a display name (e.g., `"My Support Agent"`) instead of a resource 
 
 ## Commands
 
-| Command                                                | Description                                                                                                                                                                                                                       |
-| ------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [`cxas pull`](pull.md)                                 | Export an app from CX Agent Studio to a local directory.                                                                                                                                                                          |
-| [`cxas push`](push.md)                                 | Upload a local agent directory back to CX Agent Studio.                                                                                                                                                                           |
-| [`cxas diff`](diff.md)                                 | Compare a local or Git-tracked app directory against a live CX Agent Studio app or version snapshot (read-only, `$0`).                                                                                                            |
-| [`cxas create`](create.md)                             | Create a brand-new app in CX Agent Studio.                                                                                                                                                                                        |
-| [`cxas delete`](delete.md)                             | Permanently delete an app.                                                                                                                                                                                                        |
-| [`cxas branch`](branch.md)                             | Clone an existing app into a new one (pull → create → push).                                                                                                                                                                      |
-| [`cxas apps`](apps.md)                                 | List all apps or get details about a specific one.                                                                                                                                                                                |
-| [`cxas export`](export.md)                             | Export an evaluation definition to a YAML or JSON file.                                                                                                                                                                           |
-| [`cxas push-eval`](push-eval.md)                       | Upload evaluation definitions from a YAML file to an app.                                                                                                                                                                         |
-| [`cxas run`](run.md)                                   | Trigger evaluations and optionally wait for results.                                                                                                                                                                              |
-| [`cxas test-tools`](test-tools.md)                     | Run unit tests against your agent's tools.                                                                                                                                                                                        |
-| [`cxas test-callbacks`](test-callbacks.md)             | Run unit tests for all callbacks in an app directory.                                                                                                                                                                             |
-| [`cxas test-single-callback`](test-single-callback.md) | Run unit tests for a single, specific callback.                                                                                                                                                                                   |
-| [`cxas ci-test`](ci-test.md)                           | Run the full CI test lifecycle against a temporary app.                                                                                                                                                                           |
-| [`cxas local-test`](local-test.md)                     | Run the CI test lifecycle inside a local Docker container.                                                                                                                                                                        |
-| [`cxas init-github-action`](init-github-action.md)     | Generate a GitHub Actions workflow file for your agent.                                                                                                                                                                           |
-| [`cxas lint`](lint.md)                                 | Fast, deterministic structural and configuration linter across 60+ rules.                                                                                                                                                         |
-| [`cxas llm-lint`](llm-lint.md)                         | AI-driven semantic natural language prompt linter for sub-agent instructions using Gemini.                                                                                                                                        |
-| [`cxas help`](index.md)                                | Show detailed help for the CLI or any specific subcommand.                                                                                                                                                                        |
-| [`cxas init`](init.md)                                 | Bootstrap a project with AI agent development skills.                                                                                                                                                                             |
-| [`cxas insights`](insights.md)                         | Manage QA scorecards via the Insights API.                                                                                                                                                                                        |
-| [`cxas trace`](trace.md)                               | Inspect, analyze, and report on individual conversations (deployed/build/eval) — list, fetch report, merge Cloud Logs, download/analyze audio with Gemini, replay against current agent, aggregate stats, and flag platform bugs. |
-| [`cxas arc`](arc.md)                                   | Chat with Arc, the CX Agent Studio AI assistant — design contracts, build agents from PRDs, answer confirmation cards, poll evaluation runs, and manage assistant sessions.                                                       |
+| Command | Description |
+|---------|-------------|
+| [`cxas pull`](pull.md) | Export an app from CX Agent Studio to a local directory. |
+| [`cxas push`](push.md) | Upload a local agent directory back to CX Agent Studio. |
+| [`cxas diff`](diff.md) | Compare a local or Git-tracked app directory against a live CX Agent Studio app or version snapshot (read-only, `$0`). |
+| [`cxas create`](create.md) | Create a brand-new app in CX Agent Studio. |
+| [`cxas delete`](delete.md) | Permanently delete an app. |
+| [`cxas branch`](branch.md) | Clone an existing app into a new one (pull → create → push). |
+| [`cxas apps`](apps.md) | List all apps or get details about a specific one. |
+| [`cxas export`](export.md) | Export an evaluation definition to a YAML or JSON file. |
+| [`cxas push-eval`](push-eval.md) | Upload evaluation definitions from a YAML file to an app. |
+| [`cxas run`](run.md) | Trigger evaluations and optionally wait for results. |
+| [`cxas test-tools`](test-tools.md) | Run unit tests against your agent's tools. |
+| [`cxas test-callbacks`](test-callbacks.md) | Run unit tests for all callbacks in an app directory. |
+| [`cxas test-single-callback`](test-single-callback.md) | Run unit tests for a single, specific callback. |
+| [`cxas ci-test`](ci-test.md) | Run the full CI test lifecycle against a temporary app. |
+| [`cxas local-test`](local-test.md) | Run the CI test lifecycle inside a local Docker container. |
+| [`cxas init-github-action`](init-github-action.md) | Generate a GitHub Actions workflow file for your agent. |
+| [`cxas lint`](lint.md) | Fast, deterministic structural and configuration linter across 60+ rules. |
+| [`cxas llm-lint`](llm-lint.md) | AI-driven semantic natural language prompt linter for sub-agent instructions using Gemini. |
+| [`cxas help`](index.md) | Show detailed help for the CLI or any specific subcommand. |
+| [`cxas init`](init.md) | Bootstrap a project with AI agent development skills. |
+| [`cxas insights`](insights.md) | Manage QA scorecards via the Insights API. |
+| [`cxas trace`](trace.md) | Inspect, analyze, and report on individual conversations (deployed/build/eval) — list, fetch report, merge Cloud Logs, download/analyze audio with Gemini, replay against current agent, aggregate stats, and flag platform bugs. |
+| [`cxas arc`](arc.md) | Chat with Arc, the CX Agent Studio AI assistant — design contracts, build agents from PRDs, answer confirmation cards, poll evaluation runs, and manage assistant sessions. |
 
-______________________________________________________________________
+---
 
 ## Static Linting vs AI Semantic Linting
 
 CXAS provides two complementary linting tools designed for different stages of your development workflow:
 
 1. **`cxas lint` (Static Structural Linter)**
-
    - **What it does:** Runs deterministic checks against file layouts, YAML/JSON schemas, `app.yaml`/`app.json` configs, callback naming conventions, and basic instruction lengths.
    - **When to run:** Continuously while coding, inside Git pre-commit hooks, and as a fast initial gate in local/CI test pipelines.
 
-1. **`cxas llm-lint` (AI Semantic Linter)**
-
+2. **`cxas llm-lint` (AI Semantic Linter)**
    - **What it does:** Uses Gemini to review the *actual meaning, tone, persona adherence, and logical consistency* of your natural language prompts (`instruction.txt`, `global_instruction.txt`, and dynamic state instructions in `before_agent_callbacks`).
    - **When to run:** When authoring or refactoring prompt engineering instructions, conducting thorough prompt quality reviews, or preparing for high-stakes production deployments.

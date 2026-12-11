@@ -50,7 +50,7 @@ from cxas_scrapi.utils.env_vars import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
     from google.protobuf.descriptor import Descriptor
 
@@ -500,19 +500,24 @@ def _compute_manifest_rel(source_path: Path, src_manifest: Path) -> Path:
     return manifest_resolved.relative_to(source_path.resolve())
 
 
+def _quote_dir_for_context(raw_dir: str, quote: str | None) -> str:
+    """Escape ``raw_dir`` for unquoted, single-quoted, or double-quoted use."""
+    if quote == "'":
+        return raw_dir.replace("'", "'\\''")
+    if quote == '"':
+        return (
+            raw_dir.replace("\\", "\\\\")
+            .replace('"', '\\"')
+            .replace("$", "\\$")
+            .replace("`", "\\`")
+        )
+    return shlex.quote(raw_dir)
+
+
 def _expand_stage_cmd(stage_cmd: str, staged_app_dir: Path) -> str:
     """Substitute ``{app_dir}`` placeholders with quote-aware shell escaping."""
     placeholder = "{app_dir}"
     raw_dir = str(staged_app_dir)
-    quoted_dir = shlex.quote(raw_dir)
-    single_quoted_dir = raw_dir.replace("'", "'\\''")
-    double_quoted_dir = (
-        raw_dir.replace("\\", "\\\\")
-        .replace('"', '\\"')
-        .replace("$", "\\$")
-        .replace("`", "\\`")
-    )
-
     out: list[str] = []
     quote: str | None = None
     idx = 0
@@ -526,27 +531,48 @@ def _expand_stage_cmd(stage_cmd: str, staged_app_dir: Path) -> str:
             continue
         if quote is None and ch in ("'", '"'):
             quote = ch
-            out.append(ch)
-            idx += 1
-            continue
-        if quote is not None and ch == quote:
+        elif quote is not None and ch == quote:
             quote = None
-            out.append(ch)
-            idx += 1
-            continue
-        if stage_cmd.startswith(placeholder, idx):
-            if quote == "'":
-                out.append(single_quoted_dir)
-            elif quote == '"':
-                out.append(double_quoted_dir)
-            else:
-                out.append(quoted_dir)
+        elif stage_cmd.startswith(placeholder, idx):
+            out.append(_quote_dir_for_context(raw_dir, quote))
             idx += len(placeholder)
             continue
         out.append(ch)
         idx += 1
 
     return "".join(out)
+
+
+def _apply_openapi_url_to_schemas(resource_dir: Path, url: str) -> None:
+    """Substitute ``$env_var`` in OpenAPI schemas inside ``resource_dir``."""
+    stripped = url.strip()
+    for schema_name in _OPENAPI_SCHEMA_NAMES:
+        schema_path = resource_dir / schema_name
+        if not schema_path.is_file():
+            continue
+        try:
+            raw = schema_path.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        if ENV_VAR_PLACEHOLDER not in raw:
+            continue
+        updated = _OPENAPI_ENV_VAR_URL_RE.sub(rf"\g<1>{stripped}", raw, count=1)
+        if updated != raw:
+            schema_path.write_text(updated, encoding="utf-8")
+
+
+def _fallback_resolve_category_urls(
+    cat_dir: Path, cat_env: dict[str, Any], container_key: str
+) -> None:
+    """Apply environment.json OpenAPI URLs across one resource category dir."""
+    for child in sorted(cat_dir.iterdir()):
+        if not child.is_dir():
+            continue
+        block = cat_env.get(child.name)
+        oa = block.get(container_key) if isinstance(block, dict) else None
+        url = oa.get("url") if isinstance(oa, dict) else None
+        if isinstance(url, str) and url.strip():
+            _apply_openapi_url_to_schemas(child, url)
 
 
 def _fallback_resolve_openapi_env_urls(app_dir: Path) -> None:
@@ -567,32 +593,8 @@ def _fallback_resolve_openapi_env_urls(app_dir: Path) -> None:
     ):
         cat_env = env_data.get(category)
         cat_dir = app_dir / category
-        if not isinstance(cat_env, dict) or not cat_dir.is_dir():
-            continue
-        for child in sorted(cat_dir.iterdir()):
-            if not child.is_dir():
-                continue
-            block = cat_env.get(child.name)
-            if not isinstance(block, dict):
-                continue
-            oa = block.get(container_key)
-            url = oa.get("url") if isinstance(oa, dict) else None
-            if not isinstance(url, str) or not url.strip():
-                continue
-            for schema_name in _OPENAPI_SCHEMA_NAMES:
-                schema_path = child / schema_name
-                if not schema_path.is_file():
-                    continue
-                try:
-                    raw = schema_path.read_text(encoding="utf-8")
-                except OSError:
-                    continue
-                if ENV_VAR_PLACEHOLDER in raw:
-                    updated = _OPENAPI_ENV_VAR_URL_RE.sub(
-                        rf"\g<1>{url.strip()}", raw, count=1
-                    )
-                    if updated != raw:
-                        schema_path.write_text(updated, encoding="utf-8")
+        if isinstance(cat_env, dict) and cat_dir.is_dir():
+            _fallback_resolve_category_urls(cat_dir, cat_env, container_key)
 
 
 def _resolve_env_vars_in_dir(app_dir: Path, *, strict: bool) -> None:
@@ -628,6 +630,135 @@ def _resolve_env_vars_in_dir(app_dir: Path, *, strict: bool) -> None:
         _fallback_resolve_openapi_env_urls(app_dir)
 
 
+def _resolve_git_ref_commit(source_path: Path, ref: str) -> tuple[Path, str]:
+    """Return ``(repo_toplevel, commit_sha)`` for ``ref`` inside a git repo."""
+    if ref.startswith("-"):
+        raise DiffError(f"Invalid git ref: {ref}")
+    top_proc = subprocess.run(
+        ["git", "-C", str(source_path), "rev-parse", "--show-toplevel"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if top_proc.returncode != 0 or not top_proc.stdout.strip():
+        detail = (top_proc.stderr or top_proc.stdout).strip()
+        raise DiffError(
+            f"Cannot stage git ref '{ref}': {source_path} is not inside a "
+            f"git repository ({detail})"
+        )
+    toplevel = Path(top_proc.stdout.strip()).resolve()
+    verify_proc = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(toplevel),
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            f"{ref}^{{commit}}",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if verify_proc.returncode != 0:
+        detail = (verify_proc.stderr or verify_proc.stdout).strip()
+        raise DiffError(
+            f"Git ref '{ref}' could not be resolved in {toplevel}: {detail}"
+        )
+    return toplevel, verify_proc.stdout.strip()
+
+
+def _stage_from_git_ref(
+    source_path: Path, stage_root: Path, ref: str
+) -> tuple[Path, Path, str]:
+    """Archive ``ref`` into ``stage_root`` and return staged app metadata."""
+    toplevel, commit_sha = _resolve_git_ref_commit(source_path, ref)
+    rel_sub = source_path.resolve().relative_to(toplevel)
+    archive_cmd = [
+        "git",
+        "-C",
+        str(toplevel),
+        "archive",
+        "--format=tar",
+        commit_sha,
+    ]
+    if rel_sub != Path("."):
+        archive_cmd.extend(["--", rel_sub.as_posix()])
+
+    archive_proc = subprocess.run(archive_cmd, capture_output=True, check=False)
+    if archive_proc.returncode != 0:
+        stderr_text = archive_proc.stderr.decode(
+            "utf-8", errors="replace"
+        ).strip()
+        raise DiffError(f"git archive failed for ref '{ref}': {stderr_text}")
+
+    try:
+        with tarfile.open(
+            fileobj=io.BytesIO(archive_proc.stdout), mode="r:"
+        ) as tf:
+            _safe_extract_tar(tf, stage_root)
+    except tarfile.TarError as exc:
+        raise DiffError(
+            f"Failed to extract git archive for ref '{ref}': {exc}"
+        ) from exc
+
+    search_root = stage_root / rel_sub if rel_sub != Path(".") else stage_root
+    manifest_rel, export_format = detect_app_manifest(search_root)
+    staged_manifest = search_root / manifest_rel
+    return (
+        staged_manifest.parent,
+        staged_manifest.relative_to(stage_root),
+        export_format,
+    )
+
+
+def _stage_from_working_tree(
+    source_path: Path, stage_root: Path
+) -> tuple[Path, Path, str]:
+    """Copy a working-tree app directory into ``stage_root``."""
+    rel_manifest, export_format = detect_app_manifest(source_path)
+    src_manifest = (source_path.resolve() / rel_manifest).resolve()
+    src_app_dir = src_manifest.parent
+    app_manifest_rel = _compute_manifest_rel(source_path, src_manifest)
+    staged_app_dir = stage_root / src_app_dir.name
+    shutil.copytree(
+        src_app_dir,
+        staged_app_dir,
+        ignore=shutil.ignore_patterns(
+            "__pycache__", "*.pyc", ".DS_Store", ".git"
+        ),
+    )
+    return staged_app_dir, app_manifest_rel, export_format
+
+
+def _run_stage_cmd(
+    stage_cmd: str,
+    staged_app_dir: Path,
+    stage_root: Path,
+    cwd: Path | None,
+) -> None:
+    """Execute ``--stage-cmd`` against the temporary staged app directory."""
+    cmd_env = os.environ.copy()
+    cmd_env["CXAS_STAGE_APP_DIR"] = str(staged_app_dir)
+    cmd_env["CXAS_STAGE_ROOT"] = str(stage_root)
+    expanded_cmd = _expand_stage_cmd(stage_cmd, staged_app_dir)
+    proc = subprocess.run(
+        expanded_cmd,
+        shell=True,
+        cwd=str(cwd or Path.cwd()),
+        env=cmd_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()
+        raise DiffError(
+            f"--stage-cmd failed (exit {proc.returncode}): {detail}"
+        )
+
+
 def stage_local_app(
     source_path: Path,
     stage_root: Path,
@@ -657,95 +788,12 @@ def stage_local_app(
     stage_root.mkdir(parents=True, exist_ok=True)
 
     if ref is not None:
-        if ref.startswith("-"):
-            raise DiffError(f"Invalid git ref: {ref}")
-        top_proc = subprocess.run(
-            ["git", "-C", str(source_path), "rev-parse", "--show-toplevel"],
-            capture_output=True,
-            text=True,
-            check=False,
+        staged_app_dir, app_manifest_rel, export_format = _stage_from_git_ref(
+            source_path, stage_root, ref
         )
-        if top_proc.returncode != 0 or not top_proc.stdout.strip():
-            detail = (top_proc.stderr or top_proc.stdout).strip()
-            raise DiffError(
-                f"Cannot stage git ref '{ref}': {source_path} is not inside a "
-                f"git repository ({detail})"
-            )
-        toplevel = Path(top_proc.stdout.strip()).resolve()
-
-        verify_proc = subprocess.run(
-            [
-                "git",
-                "-C",
-                str(toplevel),
-                "rev-parse",
-                "--verify",
-                "--end-of-options",
-                f"{ref}^{{commit}}",
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if verify_proc.returncode != 0:
-            detail = (verify_proc.stderr or verify_proc.stdout).strip()
-            raise DiffError(
-                f"Git ref '{ref}' could not be resolved in {toplevel}: {detail}"
-            )
-        commit_sha = verify_proc.stdout.strip()
-
-        rel_sub = source_path.resolve().relative_to(toplevel)
-        archive_cmd = [
-            "git",
-            "-C",
-            str(toplevel),
-            "archive",
-            "--format=tar",
-            commit_sha,
-        ]
-        if rel_sub != Path("."):
-            archive_cmd.extend(["--", rel_sub.as_posix()])
-
-        archive_proc = subprocess.run(
-            archive_cmd, capture_output=True, check=False
-        )
-        if archive_proc.returncode != 0:
-            stderr_text = archive_proc.stderr.decode(
-                "utf-8", errors="replace"
-            ).strip()
-            raise DiffError(
-                f"git archive failed for ref '{ref}': {stderr_text}"
-            )
-
-        try:
-            with tarfile.open(
-                fileobj=io.BytesIO(archive_proc.stdout), mode="r:"
-            ) as tf:
-                _safe_extract_tar(tf, stage_root)
-        except tarfile.TarError as exc:
-            raise DiffError(
-                f"Failed to extract git archive for ref '{ref}': {exc}"
-            ) from exc
-
-        search_root = (
-            stage_root / rel_sub if rel_sub != Path(".") else stage_root
-        )
-        manifest_rel, export_format = detect_app_manifest(search_root)
-        staged_manifest = search_root / manifest_rel
-        staged_app_dir = staged_manifest.parent
-        app_manifest_rel = staged_manifest.relative_to(stage_root)
     else:
-        rel_manifest, export_format = detect_app_manifest(source_path)
-        src_manifest = (source_path.resolve() / rel_manifest).resolve()
-        src_app_dir = src_manifest.parent
-        app_manifest_rel = _compute_manifest_rel(source_path, src_manifest)
-        staged_app_dir = stage_root / src_app_dir.name
-        shutil.copytree(
-            src_app_dir,
-            staged_app_dir,
-            ignore=shutil.ignore_patterns(
-                "__pycache__", "*.pyc", ".DS_Store", ".git"
-            ),
+        staged_app_dir, app_manifest_rel, export_format = (
+            _stage_from_working_tree(source_path, stage_root)
         )
 
     env_file_applied = False
@@ -754,24 +802,7 @@ def stage_local_app(
         env_file_applied = True
 
     if stage_cmd is not None:
-        cmd_env = os.environ.copy()
-        cmd_env["CXAS_STAGE_APP_DIR"] = str(staged_app_dir)
-        cmd_env["CXAS_STAGE_ROOT"] = str(stage_root)
-        expanded_cmd = _expand_stage_cmd(stage_cmd, staged_app_dir)
-        proc = subprocess.run(
-            expanded_cmd,
-            shell=True,
-            cwd=str(stage_cmd_cwd or Path.cwd()),
-            env=cmd_env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if proc.returncode != 0:
-            detail = (proc.stderr or proc.stdout).strip()
-            raise DiffError(
-                f"--stage-cmd failed (exit {proc.returncode}): {detail}"
-            )
+        _run_stage_cmd(stage_cmd, staged_app_dir, stage_root, stage_cmd_cwd)
 
     if resolve_env_vars:
         _resolve_env_vars_in_dir(staged_app_dir, strict=True)
@@ -880,6 +911,16 @@ def _normalize_text_newlines(text: str) -> str:
     return normalized
 
 
+def _strip_null_schema_defaults(decls: Any) -> None:
+    """Strip explicit ``default: null`` entries from variable declarations."""
+    if not isinstance(decls, list):
+        return
+    for decl in decls:
+        schema = decl.get("schema") if isinstance(decl, dict) else None
+        if isinstance(schema, dict) and schema.get("default") is None:
+            schema.pop("default", None)
+
+
 def _normalize_resource_dict(
     rel_path: str, data: dict[str, Any]
 ) -> dict[str, Any]:
@@ -894,18 +935,7 @@ def _normalize_resource_dict(
 
     if rel_path in _APP_MANIFEST_NAMES:
         for key in _VAR_DECL_KEYS:
-            decls = out.get(key)
-            if isinstance(decls, list):
-                for decl in decls:
-                    if not isinstance(decl, dict):
-                        continue
-                    schema = decl.get("schema")
-                    if (
-                        isinstance(schema, dict)
-                        and "default" in schema
-                        and schema["default"] is None
-                    ):
-                        schema.pop("default", None)
+            _strip_null_schema_defaults(out.get(key))
 
     return out
 
@@ -934,20 +964,65 @@ def _strip_proto_bool_leaves(
             sub_cleaned, sub_removed = _strip_proto_bool_leaves(
                 val, desc, cur_path
             )
-            if sub_removed:
-                removed_any = True
-                if sub_cleaned:
-                    cleaned[key] = sub_cleaned
-            else:
+            removed_any = removed_any or sub_removed
+            if sub_cleaned or not sub_removed:
                 cleaned[key] = sub_cleaned
-        elif (
+            continue
+        is_bool_leaf = (
             isinstance(val, bool) or _coerce_bool(val) is not None
-        ) and _is_proto_bool_path(desc, cur_path):
+        ) and _is_proto_bool_path(desc, cur_path)
+        if is_bool_leaf:
             removed_any = True
         else:
             cleaned[key] = val
 
     return cleaned, removed_any
+
+
+def _clean_app_env_section(
+    env: dict[str, Any], app_desc: Descriptor, var_decl_keys: frozenset[str]
+) -> None:
+    """Strip client-side-only entries from ``env["app"]`` in place."""
+    app_section = env.get("app")
+    if not isinstance(app_section, dict):
+        return
+    app_removed = any(
+        app_section.pop(k, None) is not None
+        for k in list(var_decl_keys)
+        if k in app_section
+    )
+    cleaned_app, bool_removed = _strip_proto_bool_leaves(
+        app_section, app_desc, skip_keys=var_decl_keys
+    )
+    if (app_removed or bool_removed) and not cleaned_app:
+        env.pop("app", None)
+    else:
+        env["app"] = cleaned_app
+
+
+def _clean_component_env_section(
+    env: dict[str, Any], category: str, cat_desc: Descriptor
+) -> None:
+    """Strip protobuf bool overrides from ``env[category]`` in place."""
+    cat_env = env.get(category)
+    if not isinstance(cat_env, dict):
+        return
+    cat_removed = False
+    new_cat: dict[str, Any] = {}
+    for res_name, res_block in cat_env.items():
+        if not isinstance(res_block, dict):
+            new_cat[res_name] = res_block
+            continue
+        cleaned_block, block_removed = _strip_proto_bool_leaves(
+            res_block, cat_desc
+        )
+        cat_removed = cat_removed or block_removed
+        if cleaned_block or not block_removed:
+            new_cat[res_name] = cleaned_block
+    if cat_removed and not new_cat:
+        env.pop(category, None)
+    else:
+        env[category] = new_cat
 
 
 def _normalize_environment_dict(data: dict[str, Any]) -> dict[str, Any]:
@@ -967,60 +1042,55 @@ def _normalize_environment_dict(data: dict[str, Any]) -> dict[str, Any]:
 
     env = copy.deepcopy(data)
     app_desc = _RESOURCE_DESCRIPTORS["app"]
-
-    # 1. App-level section under env["app"]
-    app_section = env.get("app")
-    if isinstance(app_section, dict):
-        app_removed = False
-        for decl_key in _APP_VAR_DECL_KEYS:
-            if decl_key in app_section:
-                app_section.pop(decl_key, None)
-                app_removed = True
-        cleaned_app, bool_removed = _strip_proto_bool_leaves(
-            app_section, app_desc, skip_keys=_APP_VAR_DECL_KEYS
-        )
-        if (app_removed or bool_removed) and not cleaned_app:
-            env.pop("app", None)
-        else:
-            env["app"] = cleaned_app
-
-    # 2. Top-level non-category app keys
+    _clean_app_env_section(env, app_desc, _APP_VAR_DECL_KEYS)
     env, _ = _strip_proto_bool_leaves(
         env, app_desc, skip_keys=_ENV_CATEGORY_KEYS | _APP_VAR_DECL_KEYS
     )
-
-    # 3. Component-level sections: env[category][resource_name]
     for category in _COMPONENT_CATEGORIES:
-        cat_env = env.get(category)
-        if not isinstance(cat_env, dict):
-            continue
-        cat_desc = _RESOURCE_DESCRIPTORS[category]
-        cat_removed = False
-        new_cat: dict[str, Any] = {}
-        for res_name, res_block in cat_env.items():
-            if isinstance(res_block, dict):
-                cleaned_block, block_removed = _strip_proto_bool_leaves(
-                    res_block, cat_desc
-                )
-                if block_removed:
-                    cat_removed = True
-                    if cleaned_block:
-                        new_cat[res_name] = cleaned_block
-                else:
-                    new_cat[res_name] = cleaned_block
-            else:
-                new_cat[res_name] = res_block
-        if cat_removed and not new_cat:
-            env.pop(category, None)
-        else:
-            env[category] = new_cat
-
+        _clean_component_env_section(
+            env, category, _RESOURCE_DESCRIPTORS[category]
+        )
     return env
 
 
 def _is_openapi_schema_path(rel_path: str) -> bool:
     """Return True if ``rel_path`` is an OpenAPI schema YAML file."""
     return Path(rel_path).name in _OPENAPI_SCHEMA_NAMES
+
+
+def _normalize_json_text(rel_path: str, text: str) -> str:
+    """Canonicalize JSON content and strip per-env export noise."""
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        return _normalize_text_newlines(text)
+    if isinstance(data, dict):
+        data = (
+            _normalize_environment_dict(data)
+            if rel_path == "environment.json"
+            else _normalize_resource_dict(rel_path, data)
+        )
+    return json.dumps(data, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+
+
+def _normalize_yaml_text(rel_path: str, text: str) -> str:
+    """Canonicalize resource YAML while keeping OpenAPI schemas readable."""
+    if _is_openapi_schema_path(rel_path):
+        return _normalize_text_newlines(text)
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError:
+        return _normalize_text_newlines(text)
+    if data is None:
+        return _normalize_text_newlines(text)
+    if isinstance(data, dict):
+        data = _normalize_resource_dict(rel_path, data)
+    return yaml.safe_dump(
+        _sort_mapping_keys_safely(data),
+        sort_keys=False,
+        allow_unicode=True,
+        width=4096,
+    )
 
 
 def _read_comparable(
@@ -1037,39 +1107,10 @@ def _read_comparable(
 
     if not normalized:
         return False, text
-
     if rel_path.endswith(".json"):
-        try:
-            data = json.loads(text)
-        except json.JSONDecodeError:
-            return False, _normalize_text_newlines(text)
-        if isinstance(data, dict):
-            if rel_path == "environment.json":
-                data = _normalize_environment_dict(data)
-            else:
-                data = _normalize_resource_dict(rel_path, data)
-        canon = json.dumps(data, indent=2, sort_keys=True, ensure_ascii=False)
-        return False, canon + "\n"
-
+        return False, _normalize_json_text(rel_path, text)
     if rel_path.endswith((".yaml", ".yml")):
-        if _is_openapi_schema_path(rel_path):
-            return False, _normalize_text_newlines(text)
-        try:
-            data = yaml.safe_load(text)
-        except yaml.YAMLError:
-            return False, _normalize_text_newlines(text)
-        if data is None:
-            return False, _normalize_text_newlines(text)
-        if isinstance(data, dict):
-            data = _normalize_resource_dict(rel_path, data)
-        dumped = yaml.safe_dump(
-            _sort_mapping_keys_safely(data),
-            sort_keys=False,
-            allow_unicode=True,
-            width=4096,
-        )
-        return False, dumped
-
+        return False, _normalize_yaml_text(rel_path, text)
     return False, _normalize_text_newlines(text)
 
 
@@ -1162,71 +1203,52 @@ def _split_lines_preserving_cr(text: str) -> list[str]:
     ]
 
 
-def compute_line_char_diff(
+def _eof_newline_diff_lines(
     remote_text: str,
     local_text: str,
     *,
-    fromfile: str = "remote",
-    tofile: str = "local",
-    context_lines: int = 3,
-    preserve_line_endings: bool = False,
-) -> tuple[list[str], int, int, int, int]:
-    """Compute unified diff lines and exact added/removed line/char counts."""
-    remote_lines = (
-        _split_lines_preserving_cr(remote_text)
-        if preserve_line_endings
-        else remote_text.splitlines()
-    )
-    local_lines = (
-        _split_lines_preserving_cr(local_text)
-        if preserve_line_endings
-        else local_text.splitlines()
-    )
-    diff_lines = list(
-        difflib.unified_diff(
-            remote_lines,
-            local_lines,
-            fromfile=fromfile,
-            tofile=tofile,
-            n=context_lines,
-            lineterm="",
-        )
-    )
-    if not diff_lines and remote_text != local_text:
-        r_cr = _split_lines_preserving_cr(remote_text)
-        l_cr = _split_lines_preserving_cr(local_text)
-        if r_cr != l_cr:
-            diff_lines = list(
-                difflib.unified_diff(
-                    r_cr,
-                    l_cr,
-                    fromfile=fromfile,
-                    tofile=tofile,
-                    n=context_lines,
-                    lineterm="",
-                )
+    fromfile: str,
+    tofile: str,
+    context_lines: int,
+) -> list[str]:
+    """Build diff lines when raw strings differ only by CR or EOF newline."""
+    r_cr = _split_lines_preserving_cr(remote_text)
+    l_cr = _split_lines_preserving_cr(local_text)
+    if r_cr != l_cr:
+        return list(
+            difflib.unified_diff(
+                r_cr,
+                l_cr,
+                fromfile=fromfile,
+                tofile=tofile,
+                n=context_lines,
+                lineterm="",
             )
-        else:
-            line_num = max(len(r_cr), 1)
-            last_line = r_cr[-1] if r_cr else ""
-            if not remote_text.endswith("\n"):
-                diff_lines = [
-                    f"--- {fromfile}",
-                    f"+++ {tofile}",
-                    f"@@ -{line_num},1 +{line_num},1 @@",
-                    f"-{last_line}",
-                    "\\ No newline at end of file",
-                    f"+{last_line}",
-                ]
-            else:
-                diff_lines = [
-                    f"--- {fromfile}",
-                    f"+++ {tofile}",
-                    f"@@ -{line_num},1 +{line_num},1 @@",
-                    f"-{last_line}",
-                    f"+{last_line}",
-                    "\\ No newline at end of file",
-                ]
+        )
+    line_num = max(len(r_cr), 1)
+    last_line = r_cr[-1] if r_cr else ""
+    header = [
+        f"--- {fromfile}",
+        f"+++ {tofile}",
+        f"@@ -{line_num},1 +{line_num},1 @@",
+    ]
+    if not remote_text.endswith("\n"):
+        return [
+            *header,
+            f"-{last_line}",
+            "\\ No newline at end of file",
+            f"+{last_line}",
+        ]
+    return [
+        *header,
+        f"-{last_line}",
+        f"+{last_line}",
+        "\\ No newline at end of file",
+    ]
+
+
+def _tally_diff_counts(diff_lines: list[str]) -> tuple[int, int, int, int]:
+    """Count added/removed lines and characters from unified diff lines."""
     lines_added = 0
     lines_removed = 0
     chars_added = 0
@@ -1238,7 +1260,42 @@ def compute_line_char_diff(
         elif line.startswith("-") and not line.startswith("---"):
             lines_removed += 1
             chars_removed += len(line) - 1
-    return diff_lines, lines_added, lines_removed, chars_added, chars_removed
+    return lines_added, lines_removed, chars_added, chars_removed
+
+
+def compute_line_char_diff(
+    remote_text: str,
+    local_text: str,
+    *,
+    fromfile: str = "remote",
+    tofile: str = "local",
+    context_lines: int = 3,
+    preserve_line_endings: bool = False,
+) -> tuple[list[str], int, int, int, int]:
+    """Compute unified diff lines and exact added/removed line/char counts."""
+    splitter = (
+        _split_lines_preserving_cr if preserve_line_endings else str.splitlines
+    )
+    diff_lines = list(
+        difflib.unified_diff(
+            splitter(remote_text),
+            splitter(local_text),
+            fromfile=fromfile,
+            tofile=tofile,
+            n=context_lines,
+            lineterm="",
+        )
+    )
+    if not diff_lines and remote_text != local_text:
+        diff_lines = _eof_newline_diff_lines(
+            remote_text,
+            local_text,
+            fromfile=fromfile,
+            tofile=tofile,
+            context_lines=context_lines,
+        )
+    la, lr, ca, cr = _tally_diff_counts(diff_lines)
+    return diff_lines, la, lr, ca, cr
 
 
 def _node_line_span(node: ast.AST) -> tuple[int, int]:
@@ -1249,6 +1306,44 @@ def _node_line_span(node: ast.AST) -> tuple[int, int]:
         start = min(start, dec_line)
     end: int = getattr(node, "end_lineno", start) or start
     return start, end
+
+
+def _single_assign_target_name(node: ast.AST) -> str | None:
+    """Return identifier name if ``node`` is a simple top-level assignment."""
+    if (
+        isinstance(node, ast.Assign)
+        and len(node.targets) == 1
+        and isinstance(node.targets[0], ast.Name)
+    ):
+        return node.targets[0].id
+    if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+        return node.target.id
+    return None
+
+
+def _extract_class_symbols(
+    node: ast.ClassDef,
+    lines: list[str],
+    add_fn: Callable[[str, str, str], None],
+) -> set[int]:
+    """Extract method and non-method body slices for a Python ``ClassDef``."""
+    c_start, c_end = _node_line_span(node)
+    method_lines: set[int] = set()
+    for child in node.body:
+        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            m_start, m_end = _node_line_span(child)
+            method_lines.update(range(m_start, m_end + 1))
+            add_fn(
+                f"{node.name}.{child.name}()",
+                "method",
+                "\n".join(lines[m_start - 1 : m_end]),
+            )
+    non_method = [
+        lines[i - 1] for i in range(c_start, c_end + 1) if i not in method_lines
+    ]
+    if any(line.strip() for line in non_method):
+        add_fn(f"class {node.name}", "class", "\n".join(non_method))
+    return set(range(c_start, c_end + 1))
 
 
 def _extract_python_symbols(text: str) -> dict[str, tuple[str, str]] | None:
@@ -1275,39 +1370,13 @@ def _extract_python_symbols(text: str) -> dict[str, tuple[str, str]] | None:
             covered.update(range(start, end + 1))
             _add(f"{node.name}()", "func", "\n".join(lines[start - 1 : end]))
         elif isinstance(node, ast.ClassDef):
-            c_start, c_end = _node_line_span(node)
-            covered.update(range(c_start, c_end + 1))
-            method_lines: set[int] = set()
-            for child in node.body:
-                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    m_start, m_end = _node_line_span(child)
-                    method_lines.update(range(m_start, m_end + 1))
-                    _add(
-                        f"{node.name}.{child.name}()",
-                        "method",
-                        "\n".join(lines[m_start - 1 : m_end]),
-                    )
-            non_method = [
-                lines[i - 1]
-                for i in range(c_start, c_end + 1)
-                if i not in method_lines
-            ]
-            if any(line.strip() for line in non_method):
-                _add(f"class {node.name}", "class", "\n".join(non_method))
-        elif (
-            isinstance(node, ast.Assign)
-            and len(node.targets) == 1
-            and isinstance(node.targets[0], ast.Name)
-        ):
-            start, end = _node_line_span(node)
-            covered.update(range(start, end + 1))
-            _add(node.targets[0].id, "const", "\n".join(lines[start - 1 : end]))
-        elif isinstance(node, ast.AnnAssign) and isinstance(
-            node.target, ast.Name
-        ):
-            start, end = _node_line_span(node)
-            covered.update(range(start, end + 1))
-            _add(node.target.id, "const", "\n".join(lines[start - 1 : end]))
+            covered.update(_extract_class_symbols(node, lines, _add))
+        else:
+            assign_name = _single_assign_target_name(node)
+            if assign_name is not None:
+                start, end = _node_line_span(node)
+                covered.update(range(start, end + 1))
+                _add(assign_name, "const", "\n".join(lines[start - 1 : end]))
 
     leftover = [
         lines[i - 1]
@@ -1425,21 +1494,25 @@ def _stringify_mapping_keys(value: Any) -> Any:
     return value
 
 
+def _strict_equal_dicts(a: dict[Any, Any], b: dict[Any, Any]) -> bool:
+    """Compare two dicts strictly by key type, key value, and nested value."""
+    if len(a) != len(b):
+        return False
+    b_typed = {(type(k), k): v for k, v in b.items()}
+    if len(b_typed) != len(a):
+        return False
+    return all(
+        (type(k), k) in b_typed and _strict_equal(v, b_typed[(type(k), k)])
+        for k, v in a.items()
+    )
+
+
 def _strict_equal(a: Any, b: Any) -> bool:
     """Recursively compare parsed JSON/YAML values, distinguishing bool/int."""
     if type(a) is not type(b):
         return False
     if isinstance(a, dict):
-        if len(a) != len(b):
-            return False
-        b_typed = {(type(k), k): v for k, v in b.items()}
-        if len(b_typed) != len(a):
-            return False
-        for k, v in a.items():
-            tkey = (type(k), k)
-            if tkey not in b_typed or not _strict_equal(v, b_typed[tkey]):
-                return False
-        return True
+        return _strict_equal_dicts(a, b)
     if isinstance(a, list):
         return len(a) == len(b) and all(
             _strict_equal(x, y) for x, y in zip(a, b, strict=True)
@@ -1456,6 +1529,66 @@ def _json_dump_canon(value: Any) -> str:
         ensure_ascii=False,
         default=str,
     )
+
+
+def _is_var_decl_list_pair(rel_path: str, key: Any, va: Any, vb: Any) -> bool:
+    """Return True if ``key`` is an app manifest variableDeclarations list."""
+    return (
+        rel_path in _APP_MANIFEST_NAMES
+        and isinstance(key, str)
+        and key in _VAR_DECL_KEYS
+        and (isinstance(va, list) or isinstance(vb, list))
+        and (va is None or isinstance(va, list))
+        and (vb is None or isinstance(vb, list))
+    )
+
+
+def _diff_variable_declarations(va: Any, vb: Any) -> list[SymbolDiff]:
+    """Diff ``variableDeclarations`` lists by each variable's ``name``."""
+    list_a = va if isinstance(va, list) else []
+    list_b = vb if isinstance(vb, list) else []
+    map_a = {
+        str(d.get("name", f"#{i}")): d
+        for i, d in enumerate(list_a)
+        if isinstance(d, dict)
+    }
+    map_b = {
+        str(d.get("name", f"#{i}")): d
+        for i, d in enumerate(list_b)
+        if isinstance(d, dict)
+    }
+    diffs: list[SymbolDiff] = []
+    for vname in sorted(set(map_a) | set(map_b)):
+        sd = _make_symbol_diff(
+            f"variable:{vname}",
+            "variable",
+            _json_dump_canon(map_a[vname]) if vname in map_a else None,
+            _json_dump_canon(map_b[vname]) if vname in map_b else None,
+        )
+        if sd is not None:
+            diffs.append(sd)
+    return diffs
+
+
+def _diff_nested_dict_keys(
+    key: Any, va: dict[Any, Any], vb: dict[Any, Any]
+) -> list[SymbolDiff]:
+    """Diff immediate children of a nested dict under ``key.<subkey>``."""
+    diffs: list[SymbolDiff] = []
+    for sk in sorted(set(va.keys()) | set(vb.keys()), key=_sort_key_safe):
+        s_in_remote = sk in va
+        s_in_local = sk in vb
+        if s_in_remote and s_in_local and _strict_equal(va[sk], vb[sk]):
+            continue
+        sd = _make_symbol_diff(
+            f"{key}.{sk}",
+            "key",
+            _json_dump_canon(va[sk]) if s_in_remote else None,
+            _json_dump_canon(vb[sk]) if s_in_local else None,
+        )
+        if sd is not None:
+            diffs.append(sd)
+    return diffs
 
 
 def _diff_mapping_symbols(
@@ -1477,54 +1610,12 @@ def _diff_mapping_symbols(
         if in_remote and in_local and _strict_equal(va, vb):
             continue
 
-        if (
-            rel_path in _APP_MANIFEST_NAMES
-            and isinstance(key, str)
-            and key in _VAR_DECL_KEYS
-            and (isinstance(va, list) or isinstance(vb, list))
-            and (va is None or isinstance(va, list))
-            and (vb is None or isinstance(vb, list))
-        ):
-            list_a = va if isinstance(va, list) else []
-            list_b = vb if isinstance(vb, list) else []
-            map_a = {
-                str(d.get("name", f"#{i}")): d
-                for i, d in enumerate(list_a)
-                if isinstance(d, dict)
-            }
-            map_b = {
-                str(d.get("name", f"#{i}")): d
-                for i, d in enumerate(list_b)
-                if isinstance(d, dict)
-            }
-            for vname in sorted(set(map_a) | set(map_b)):
-                sd = _make_symbol_diff(
-                    f"variable:{vname}",
-                    "variable",
-                    _json_dump_canon(map_a[vname]) if vname in map_a else None,
-                    _json_dump_canon(map_b[vname]) if vname in map_b else None,
-                )
-                if sd is not None:
-                    results.append(sd)
+        if _is_var_decl_list_pair(rel_path, key, va, vb):
+            results.extend(_diff_variable_declarations(va, vb))
             continue
 
         if isinstance(va, dict) and isinstance(vb, dict):
-            sub_keys = sorted(
-                set(va.keys()) | set(vb.keys()), key=_sort_key_safe
-            )
-            for sk in sub_keys:
-                s_in_remote = sk in va
-                s_in_local = sk in vb
-                if s_in_remote and s_in_local and _strict_equal(va[sk], vb[sk]):
-                    continue
-                sd = _make_symbol_diff(
-                    f"{key}.{sk}",
-                    "key",
-                    _json_dump_canon(va[sk]) if s_in_remote else None,
-                    _json_dump_canon(vb[sk]) if s_in_local else None,
-                )
-                if sd is not None:
-                    results.append(sd)
+            results.extend(_diff_nested_dict_keys(key, va, vb))
             continue
 
         sd = _make_symbol_diff(
@@ -1580,6 +1671,19 @@ def diff_file_symbols(
     return []
 
 
+def _extract_display_name(data: Any) -> str | None:
+    """Extract non-empty ``displayName``/``display_name`` from a manifest."""
+    if not isinstance(data, dict):
+        return None
+    for container in (data, data.get("app")):
+        if not isinstance(container, dict):
+            continue
+        disp = container.get("displayName") or container.get("display_name")
+        if isinstance(disp, str) and disp.strip():
+            return disp.strip()
+    return None
+
+
 def _read_app_display_name(app_dir: Path) -> str | None:
     """Read ``displayName`` or ``display_name`` from the app manifest."""
     for fname, is_yaml in (("app.json", False), ("app.yaml", True)):
@@ -1591,14 +1695,9 @@ def _read_app_display_name(app_dir: Path) -> str | None:
             data = yaml.safe_load(text) if is_yaml else json.loads(text)
         except (OSError, json.JSONDecodeError, yaml.YAMLError):
             continue
-        if not isinstance(data, dict):
-            continue
-        for container in (data, data.get("app")):
-            if not isinstance(container, dict):
-                continue
-            disp = container.get("displayName") or container.get("display_name")
-            if isinstance(disp, str) and disp.strip():
-                return disp.strip()
+        disp = _extract_display_name(data)
+        if disp is not None:
+            return disp
     return None
 
 
@@ -1614,25 +1713,13 @@ def _infer_manifest_info(
     return "app.json", "JSON"
 
 
-def diff_directories(
+def _validate_diff_dirs_args(
     local_app_dir: Path,
     remote_app_dir: Path,
-    *,
-    local_source: str | None = None,
-    app_manifest_rel: str | None = None,
-    remote_app: str | None = None,
-    remote_display_name: str | None = None,
-    remote_version: str | None = None,
-    export_format: str | None = None,
-    normalized: bool = True,
-    env_file_applied: bool = False,
-    evals_mode: str = "auto",
-    exclude_patterns: Sequence[str] = (),
-    context_lines: int = 3,
-    full_new_files: bool = False,
-    recent_changelogs: Sequence[ChangelogHint] = (),
-) -> DriftReport:
-    """Compare two staged/exported CXAS app directories without GCP calls."""
+    evals_mode: str,
+    context_lines: int,
+) -> None:
+    """Validate arguments passed to ``diff_directories``."""
     if not local_app_dir.exists() or not local_app_dir.is_dir():
         raise DiffError(f"Local app directory does not exist: {local_app_dir}")
     if not remote_app_dir.exists() or not remote_app_dir.is_dir():
@@ -1649,24 +1736,14 @@ def diff_directories(
             f"Context lines must be non-negative (got {context_lines})."
         )
 
-    inferred_manifest, inferred_fmt = _infer_manifest_info(
-        local_app_dir, remote_app_dir
-    )
-    eff_manifest_rel = app_manifest_rel or inferred_manifest
-    eff_export_format = export_format or inferred_fmt
-    eff_local_source = (
-        local_source or f"local directory ({local_app_dir.resolve()})"
-    )
-    eff_remote_display = (
-        remote_display_name
-        if remote_display_name is not None
-        else _read_app_display_name(remote_app_dir)
-    )
 
-    local_files, remote_files = _collect_scoped_files(
-        local_app_dir, remote_app_dir, normalized=normalized
-    )
-
+def _filter_diff_file_sets(
+    local_files: set[str],
+    remote_files: set[str],
+    evals_mode: str,
+    exclude_patterns: Sequence[str],
+) -> tuple[set[str], set[str], list[str]]:
+    """Apply ``--evals`` and ``--exclude`` filtering to both file sets."""
     local_has_evals = any(
         p.split("/", 1)[0] in EVAL_TOP_DIRS for p in local_files
     )
@@ -1695,154 +1772,217 @@ def diff_directories(
             p for p in remote_files if not _matches_exclude(p, exclude_patterns)
         }
 
-    only_in_local: list[FileDiff] = []
-    for rel in sorted(local_files - remote_files):
-        is_bin, content = _read_comparable(
-            local_app_dir, rel, normalized=normalized
-        )
-        if is_bin:
-            only_in_local.append(
-                FileDiff(path=rel, status="only_in_local", binary=True)
-            )
-            continue
-        assert isinstance(content, str)
-        lines = content.splitlines()
-        diff_lines: list[str] = []
-        if full_new_files:
-            diff_lines = list(
-                difflib.unified_diff(
-                    [],
-                    lines,
-                    fromfile="/dev/null",
-                    tofile=f"local/{rel}",
-                    n=context_lines,
-                    lineterm="",
-                )
-            )
-        only_in_local.append(
-            FileDiff(
-                path=rel,
-                status="only_in_local",
-                lines_added=len(lines),
-                chars_added=sum(len(line) for line in lines),
-                diff_lines=diff_lines,
-            )
-        )
+    return local_files, remote_files, skipped_eval_files
 
-    only_in_remote: list[FileDiff] = []
-    for rel in sorted(remote_files - local_files):
-        is_bin, content = _read_comparable(
-            remote_app_dir, rel, normalized=normalized
-        )
-        if is_bin:
-            only_in_remote.append(
-                FileDiff(path=rel, status="only_in_remote", binary=True)
-            )
-            continue
-        assert isinstance(content, str)
-        lines = content.splitlines()
-        diff_lines = []
-        if full_new_files:
-            diff_lines = list(
-                difflib.unified_diff(
-                    lines,
-                    [],
-                    fromfile=f"remote/{rel}",
-                    tofile="/dev/null",
-                    n=context_lines,
-                    lineterm="",
-                )
-            )
-        only_in_remote.append(
-            FileDiff(
-                path=rel,
-                status="only_in_remote",
-                lines_removed=len(lines),
-                chars_removed=sum(len(line) for line in lines),
-                diff_lines=diff_lines,
+
+def _build_one_sided_diff(
+    app_dir: Path,
+    rel: str,
+    status: str,
+    *,
+    normalized: bool,
+    full_new_files: bool,
+    context_lines: int,
+) -> FileDiff:
+    """Build a ``FileDiff`` for a file present only on one side."""
+    is_bin, content = _read_comparable(app_dir, rel, normalized=normalized)
+    if is_bin:
+        return FileDiff(path=rel, status=status, binary=True)
+    assert isinstance(content, str)
+    lines = content.splitlines()
+    char_count = sum(len(line) for line in lines)
+    is_local = status == "only_in_local"
+    diff_lines: list[str] = []
+    if full_new_files:
+        diff_lines = list(
+            difflib.unified_diff(
+                [] if is_local else lines,
+                lines if is_local else [],
+                fromfile="/dev/null" if is_local else f"remote/{rel}",
+                tofile=f"local/{rel}" if is_local else "/dev/null",
+                n=context_lines,
+                lineterm="",
             )
         )
+    return FileDiff(
+        path=rel,
+        status=status,
+        lines_added=len(lines) if is_local else 0,
+        lines_removed=0 if is_local else len(lines),
+        chars_added=char_count if is_local else 0,
+        chars_removed=0 if is_local else char_count,
+        diff_lines=diff_lines,
+    )
 
-    modified: list[FileDiff] = []
-    for rel in sorted(local_files & remote_files):
-        remote_bin, remote_val = _read_comparable(
-            remote_app_dir, rel, normalized=normalized
-        )
-        local_bin, local_val = _read_comparable(
-            local_app_dir, rel, normalized=normalized
-        )
 
-        if remote_bin or local_bin:
-            remote_bytes = (
-                remote_val
-                if isinstance(remote_val, bytes)
-                else remote_val.encode("utf-8")
-            )
-            local_bytes = (
-                local_val
-                if isinstance(local_val, bytes)
-                else local_val.encode("utf-8")
-            )
-            if remote_bytes != local_bytes:
-                modified.append(
-                    FileDiff(
-                        path=rel,
-                        status="modified",
-                        binary=True,
-                        diff_lines=[
-                            f"Binary files remote/{rel} and local/{rel} differ"
-                        ],
-                    )
-                )
-            continue
+def _openapi_yaml_semantically_equal(remote_val: str, local_val: str) -> bool:
+    """Return True if two OpenAPI YAML strings parse to strictly equal data."""
+    try:
+        remote_parsed = yaml.safe_load(remote_val)
+        local_parsed = yaml.safe_load(local_val)
+    except yaml.YAMLError:
+        return False
+    return _strict_equal(remote_parsed, local_parsed)
 
-        assert isinstance(remote_val, str)
-        assert isinstance(local_val, str)
-        if remote_val == local_val:
-            continue
 
-        if normalized and _is_openapi_schema_path(rel):
-            try:
-                remote_parsed = yaml.safe_load(remote_val)
-                local_parsed = yaml.safe_load(local_val)
-            except yaml.YAMLError:
-                pass
-            else:
-                if _strict_equal(remote_parsed, local_parsed):
-                    continue
+def _build_binary_modified_diff(
+    rel: str, remote_val: str | bytes, local_val: str | bytes
+) -> FileDiff | None:
+    """Return a binary ``FileDiff`` if the two byte payloads differ."""
+    remote_bytes = (
+        remote_val
+        if isinstance(remote_val, bytes)
+        else remote_val.encode("utf-8")
+    )
+    local_bytes = (
+        local_val if isinstance(local_val, bytes) else local_val.encode("utf-8")
+    )
+    if remote_bytes == local_bytes:
+        return None
+    return FileDiff(
+        path=rel,
+        status="modified",
+        binary=True,
+        diff_lines=[f"Binary files remote/{rel} and local/{rel} differ"],
+    )
 
-        diff_lines, la, lr, ca, cr = compute_line_char_diff(
-            remote_val,
-            local_val,
-            fromfile=f"remote/{rel}",
-            tofile=f"local/{rel}",
+
+def _build_modified_diff(
+    remote_app_dir: Path,
+    local_app_dir: Path,
+    rel: str,
+    *,
+    normalized: bool,
+    context_lines: int,
+) -> FileDiff | None:
+    """Compare a shared file across both dirs, returning ``None`` if equal."""
+    remote_bin, remote_val = _read_comparable(
+        remote_app_dir, rel, normalized=normalized
+    )
+    local_bin, local_val = _read_comparable(
+        local_app_dir, rel, normalized=normalized
+    )
+    if remote_bin or local_bin:
+        return _build_binary_modified_diff(rel, remote_val, local_val)
+
+    assert isinstance(remote_val, str)
+    assert isinstance(local_val, str)
+    if remote_val == local_val:
+        return None
+    if (
+        normalized
+        and _is_openapi_schema_path(rel)
+        and _openapi_yaml_semantically_equal(remote_val, local_val)
+    ):
+        return None
+
+    diff_lines, la, lr, ca, cr = compute_line_char_diff(
+        remote_val,
+        local_val,
+        fromfile=f"remote/{rel}",
+        tofile=f"local/{rel}",
+        context_lines=context_lines,
+        preserve_line_endings=not normalized,
+    )
+    if not diff_lines:
+        return None
+
+    return FileDiff(
+        path=rel,
+        status="modified",
+        lines_added=la,
+        lines_removed=lr,
+        chars_added=ca,
+        chars_removed=cr,
+        symbols=diff_file_symbols(rel, remote_val, local_val),
+        diff_lines=diff_lines,
+    )
+
+
+def diff_directories(
+    local_app_dir: Path,
+    remote_app_dir: Path,
+    *,
+    local_source: str | None = None,
+    app_manifest_rel: str | None = None,
+    remote_app: str | None = None,
+    remote_display_name: str | None = None,
+    remote_version: str | None = None,
+    export_format: str | None = None,
+    normalized: bool = True,
+    env_file_applied: bool = False,
+    evals_mode: str = "auto",
+    exclude_patterns: Sequence[str] = (),
+    context_lines: int = 3,
+    full_new_files: bool = False,
+    recent_changelogs: Sequence[ChangelogHint] = (),
+) -> DriftReport:
+    """Compare two staged/exported CXAS app directories without GCP calls."""
+    _validate_diff_dirs_args(
+        local_app_dir, remote_app_dir, evals_mode, context_lines
+    )
+
+    inferred_manifest, inferred_fmt = _infer_manifest_info(
+        local_app_dir, remote_app_dir
+    )
+    eff_remote_display = (
+        remote_display_name
+        if remote_display_name is not None
+        else _read_app_display_name(remote_app_dir)
+    )
+
+    raw_local, raw_remote = _collect_scoped_files(
+        local_app_dir, remote_app_dir, normalized=normalized
+    )
+    local_files, remote_files, skipped_eval_files = _filter_diff_file_sets(
+        raw_local, raw_remote, evals_mode, exclude_patterns
+    )
+
+    only_in_local = [
+        _build_one_sided_diff(
+            local_app_dir,
+            rel,
+            "only_in_local",
+            normalized=normalized,
+            full_new_files=full_new_files,
             context_lines=context_lines,
-            preserve_line_endings=not normalized,
         )
-        if not diff_lines:
-            continue
-
-        symbols = diff_file_symbols(rel, remote_val, local_val)
-        modified.append(
-            FileDiff(
-                path=rel,
-                status="modified",
-                lines_added=la,
-                lines_removed=lr,
-                chars_added=ca,
-                chars_removed=cr,
-                symbols=symbols,
-                diff_lines=diff_lines,
+        for rel in sorted(local_files - remote_files)
+    ]
+    only_in_remote = [
+        _build_one_sided_diff(
+            remote_app_dir,
+            rel,
+            "only_in_remote",
+            normalized=normalized,
+            full_new_files=full_new_files,
+            context_lines=context_lines,
+        )
+        for rel in sorted(remote_files - local_files)
+    ]
+    modified = [
+        fd
+        for rel in sorted(local_files & remote_files)
+        if (
+            fd := _build_modified_diff(
+                remote_app_dir,
+                local_app_dir,
+                rel,
+                normalized=normalized,
+                context_lines=context_lines,
             )
         )
+        is not None
+    ]
 
     return DriftReport(
-        local_source=eff_local_source,
-        app_manifest_rel=eff_manifest_rel,
+        local_source=local_source
+        or f"local directory ({local_app_dir.resolve()})",
+        app_manifest_rel=app_manifest_rel or inferred_manifest,
         remote_app=remote_app,
         remote_display_name=eff_remote_display,
         remote_version=remote_version,
-        export_format=eff_export_format,
+        export_format=export_format or inferred_fmt,
         normalized=normalized,
         env_file_applied=env_file_applied,
         only_in_local=only_in_local,
@@ -1851,6 +1991,53 @@ def diff_directories(
         skipped_eval_files=skipped_eval_files,
         recent_changelogs=list(recent_changelogs),
     )
+
+
+def _validate_diff_app_args(
+    *,
+    remote_dir: Path | None,
+    apps_client: Apps | None,
+    app_name: str | None,
+    version_id: str | None,
+    include_changelog: bool,
+) -> None:
+    """Validate mutually exclusive target options for ``AppDiffer.diff_app``."""
+    if remote_dir is None:
+        if apps_client is None or not app_name:
+            raise DiffError(
+                "Either remote_dir or both apps_client and app_name must be "
+                "provided."
+            )
+        return
+    if app_name is not None or apps_client is not None:
+        raise DiffError(
+            "--remote-dir cannot be combined with a live remote "
+            "target (--to / app_name)."
+        )
+    if version_id is not None:
+        raise DiffError("--remote-dir cannot be combined with --version-id.")
+    if include_changelog:
+        raise DiffError("--remote-dir cannot be combined with --changelog.")
+    if not remote_dir.exists() or not remote_dir.is_dir():
+        raise DiffError(f"Remote directory not found: {remote_dir}")
+
+
+def _resolve_remote_version(
+    app_name: str, version_id: str | None, creds: Any
+) -> str | None:
+    """Resolve an optional ``--version-id`` into a full CES version name."""
+    if version_id is None:
+        return None
+    from cxas_scrapi.core.versions import Versions  # noqa: PLC0415
+
+    try:
+        return Versions(app_name=app_name, creds=creds).resolve_version_name(
+            version_id
+        )
+    except Exception as exc:
+        raise DiffError(
+            f"Failed to resolve version '{version_id}': {exc}"
+        ) from exc
 
 
 class AppDiffer:
@@ -1897,6 +2084,84 @@ class AppDiffer:
         merged.update(kwargs)
         return diff_directories(local_app_dir, remote_app_dir, **merged)
 
+    def _prepare_offline_remote(
+        self,
+        remote_dir: Path,
+        remote_stage_root: Path,
+        remote_display_name: str | None,
+    ) -> tuple[Path, str, str]:
+        """Stage an offline ``--remote-dir`` baseline without mutating it."""
+        remote_manifest_rel, _ = detect_app_manifest(remote_dir)
+        resolved_remote_src = (
+            remote_dir.resolve() / remote_manifest_rel
+        ).parent
+        staged_remote_dir = remote_stage_root / resolved_remote_src.name
+        shutil.copytree(
+            resolved_remote_src,
+            staged_remote_dir,
+            ignore=shutil.ignore_patterns(
+                "__pycache__", "*.pyc", ".DS_Store", ".git"
+            ),
+        )
+        if self.normalized:
+            _resolve_env_vars_in_dir(staged_remote_dir, strict=False)
+        effective_display = remote_display_name or _read_app_display_name(
+            staged_remote_dir
+        )
+        return staged_remote_dir, str(resolved_remote_src), effective_display
+
+    def _prepare_live_remote(
+        self,
+        apps_client: Apps,
+        app_name: str,
+        remote_stage_root: Path,
+        *,
+        export_format: str,
+        version_id: str | None,
+        remote_display_name: str | None,
+        include_changelog: bool,
+        changelog_limit: int,
+    ) -> tuple[Path, str, str, str | None, list[ChangelogHint]]:
+        """Export a live CES app (or version) and optional changelogs."""
+        creds = getattr(apps_client, "creds", None)
+        resolved_version = _resolve_remote_version(app_name, version_id, creds)
+        try:
+            staged_remote_dir = export_remote_app(
+                apps_client,
+                app_name,
+                remote_stage_root,
+                export_format=export_format,
+                app_version=resolved_version,
+                resolve_env_vars=self.normalized,
+            )
+        except DiffError:
+            raise
+        except Exception as exc:
+            raise DiffError(
+                f"Failed to export remote app '{app_name}': {exc}"
+            ) from exc
+
+        effective_display = remote_display_name or _read_app_display_name(
+            staged_remote_dir
+        )
+        changelogs: list[ChangelogHint] = []
+        if include_changelog:
+            try:
+                changelogs = fetch_recent_changelogs(
+                    app_name, creds=creds, limit=changelog_limit
+                )
+            except Exception as exc:
+                raise DiffError(
+                    f"Failed to fetch changelogs for '{app_name}': {exc}"
+                ) from exc
+        return (
+            staged_remote_dir,
+            app_name,
+            effective_display,
+            resolved_version,
+            changelogs,
+        )
+
     def diff_app(
         self,
         source_path: Path,
@@ -1914,33 +2179,16 @@ class AppDiffer:
         keep_temp: bool = False,
     ) -> tuple[DriftReport, Path | None]:
         """Stage a local/Git app, obtain the remote baseline, and diff them."""
-        if remote_dir is not None:
-            if app_name is not None or apps_client is not None:
-                raise DiffError(
-                    "--remote-dir cannot be combined with a live remote "
-                    "target (--to / app_name)."
-                )
-            if version_id is not None:
-                raise DiffError(
-                    "--remote-dir cannot be combined with --version-id."
-                )
-            if include_changelog:
-                raise DiffError(
-                    "--remote-dir cannot be combined with --changelog."
-                )
-            if not remote_dir.exists() or not remote_dir.is_dir():
-                raise DiffError(f"Remote directory not found: {remote_dir}")
-        elif apps_client is None or not app_name:
-            raise DiffError(
-                "Either remote_dir or both apps_client and app_name must be "
-                "provided."
-            )
+        _validate_diff_app_args(
+            remote_dir=remote_dir,
+            apps_client=apps_client,
+            app_name=app_name,
+            version_id=version_id,
+            include_changelog=include_changelog,
+        )
 
         work_root = Path(tempfile.mkdtemp(prefix="cxas_diff_"))
         try:
-            local_stage_root = work_root / "local"
-            remote_stage_root = work_root / "remote"
-
             local_source = describe_local_source(source_path, ref=ref)
             (
                 staged_local_dir,
@@ -1949,7 +2197,7 @@ class AppDiffer:
                 env_file_applied,
             ) = stage_local_app(
                 source_path,
-                local_stage_root,
+                work_root / "local",
                 ref=ref,
                 env_file=env_file,
                 stage_cmd=stage_cmd,
@@ -1958,76 +2206,33 @@ class AppDiffer:
 
             resolved_version: str | None = None
             changelogs: list[ChangelogHint] = []
-
             if remote_dir is not None:
-                remote_manifest_rel, _ = detect_app_manifest(remote_dir)
-                resolved_remote_src = (
-                    remote_dir.resolve() / remote_manifest_rel
-                ).parent
-                staged_remote_dir = remote_stage_root / resolved_remote_src.name
-                shutil.copytree(
-                    resolved_remote_src,
+                (
                     staged_remote_dir,
-                    ignore=shutil.ignore_patterns(
-                        "__pycache__", "*.pyc", ".DS_Store", ".git"
-                    ),
-                )
-                if self.normalized:
-                    _resolve_env_vars_in_dir(staged_remote_dir, strict=False)
-                effective_remote_app: str | None = str(resolved_remote_src)
-                effective_display_name = (
-                    remote_display_name
-                    or _read_app_display_name(staged_remote_dir)
+                    effective_remote_app,
+                    effective_display_name,
+                ) = self._prepare_offline_remote(
+                    remote_dir, work_root / "remote", remote_display_name
                 )
             else:
                 assert apps_client is not None
                 assert app_name is not None
-                creds = getattr(apps_client, "creds", None)
-                if version_id is not None:
-                    from cxas_scrapi.core.versions import (  # noqa: PLC0415
-                        Versions,
-                    )
-
-                    try:
-                        resolved_version = Versions(
-                            app_name=app_name, creds=creds
-                        ).resolve_version_name(version_id)
-                    except Exception as exc:
-                        raise DiffError(
-                            f"Failed to resolve version '{version_id}': {exc}"
-                        ) from exc
-
-                try:
-                    staged_remote_dir = export_remote_app(
-                        apps_client,
-                        app_name,
-                        remote_stage_root,
-                        export_format=export_format,
-                        app_version=resolved_version,
-                        resolve_env_vars=self.normalized,
-                    )
-                except DiffError:
-                    raise
-                except Exception as exc:
-                    raise DiffError(
-                        f"Failed to export remote app '{app_name}': {exc}"
-                    ) from exc
-
-                effective_remote_app = app_name
-                effective_display_name = (
-                    remote_display_name
-                    or _read_app_display_name(staged_remote_dir)
+                (
+                    staged_remote_dir,
+                    effective_remote_app,
+                    effective_display_name,
+                    resolved_version,
+                    changelogs,
+                ) = self._prepare_live_remote(
+                    apps_client,
+                    app_name,
+                    work_root / "remote",
+                    export_format=export_format,
+                    version_id=version_id,
+                    remote_display_name=remote_display_name,
+                    include_changelog=include_changelog,
+                    changelog_limit=changelog_limit,
                 )
-                if include_changelog:
-                    try:
-                        changelogs = fetch_recent_changelogs(
-                            app_name, creds=creds, limit=changelog_limit
-                        )
-                    except Exception as exc:
-                        raise DiffError(
-                            f"Failed to fetch changelogs for '{app_name}': "
-                            f"{exc}"
-                        ) from exc
 
             report = self.diff_directories(
                 staged_local_dir,
