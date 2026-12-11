@@ -49,7 +49,7 @@ Exit codes:
   2  Error (invalid arguments, missing manifest/env file, git/API error)
 """
 
-_TEMPLATE_DIR = Path(__file__).resolve().parent.parent / "utils"
+_TEMPLATE_DIR = Path(__file__).parent.parent / "utils"
 
 
 def register(
@@ -957,7 +957,7 @@ def render_html(report: DriftReport, *, full_new_files: bool = False) -> str:
     from jinja2 import Environment, FileSystemLoader
 
     env = Environment(
-        loader=FileSystemLoader(str(_TEMPLATE_DIR)),
+        loader=FileSystemLoader(str(_TEMPLATE_DIR), followlinks=True),
         autoescape=True,
     )
     block_tmpl = env.get_template("versions_diff_block_template.html")
